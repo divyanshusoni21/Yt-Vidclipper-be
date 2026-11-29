@@ -646,3 +646,66 @@ class MediaProcessThrottlingTest(APITestCase):
         for _ in range(4):
             res = self.client.post(clipUrl, self.clipPayload, format="json")
             self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+    @patch("home.views.sendMail")
+    def test_email_burst_limit_blocks_fifth_request_without_affecting_polling(self, mockSendMail):
+        # Email delivery allows 4/min; 5th returns 429 while status polling remains accessible
+        self.clipRequest.status = CLIP_STATUS_CHOICES.COMPLETED
+        self.clipRequest.save(update_fields=["status"])
+        emailUrl = reverse("clip-request-send-clip-to-email")
+        emailParams = {"email": "user@example.com", "clip_request_id": str(self.clipRequest.id)}
+
+        for _ in range(4):
+            self.assertEqual(
+                self.client.get(emailUrl, emailParams).status_code,
+                status.HTTP_200_OK,
+            )
+
+        blockedEmailRes = self.client.get(emailUrl, emailParams)
+        self.assertEqual(blockedEmailRes.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertIn("Retry-After", blockedEmailRes.headers)
+
+        statusRes = self.client.get(
+            reverse("clip-request-task-status"),
+            {"clip_request_id": str(self.clipRequest.id)},
+        )
+        self.assertEqual(statusRes.status_code, status.HTTP_200_OK)
+
+    @patch("home.views.sendMail")
+    def test_email_hourly_limit_blocks_sixteenth_request_across_minutes(self, mockSendMail):
+        # Send 15 email requests spaced >60s apart in batches <=4; 16th must hit the 15/hour cap
+        self.clipRequest.status = CLIP_STATUS_CHOICES.COMPLETED
+        self.clipRequest.save(update_fields=["status"])
+        emailUrl = reverse("clip-request-send-clip-to-email")
+        emailParams = {"email": "user@example.com", "clip_request_id": str(self.clipRequest.id)}
+        fakeClock = {"now": 3_000_000.0}
+
+        def current_time():
+            return fakeClock["now"]
+
+        with (
+            patch("home.throttles.EmailBurstThrottle.timer", side_effect=current_time),
+            patch("home.throttles.EmailHourlyThrottle.timer", side_effect=current_time),
+        ):
+            for batchSize in (4, 4, 4, 3):
+                for _ in range(batchSize):
+                    res = self.client.get(emailUrl, emailParams)
+                    self.assertEqual(res.status_code, status.HTTP_200_OK)
+                # Advance >60s after each batch so the 4/min burst resets before hitting 15/hour
+                fakeClock["now"] += 70.0
+
+            blockedRes = self.client.get(emailUrl, emailParams)
+            self.assertEqual(blockedRes.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    @override_settings(ENABLE_RATE_LIMIT=False)
+    @patch("home.views.sendMail")
+    def test_email_rate_limit_can_be_disabled_via_setting(self, mockSendMail):
+        # When ENABLE_RATE_LIMIT is False, email requests beyond 4/min are not throttled
+        self.clipRequest.status = CLIP_STATUS_CHOICES.COMPLETED
+        self.clipRequest.save(update_fields=["status"])
+        emailUrl = reverse("clip-request-send-clip-to-email")
+        emailParams = {"email": "user@example.com", "clip_request_id": str(self.clipRequest.id)}
+
+        for _ in range(5):
+            res = self.client.get(emailUrl, emailParams)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)

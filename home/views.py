@@ -30,6 +30,8 @@ from .throttles import (
     ClipBurstThrottle,
     ClipHourlyThrottle,
     CreateActionThrottleMixin,
+    EmailBurstThrottle,
+    EmailHourlyThrottle,
     SpeedEditBurstThrottle,
     SpeedEditHourlyThrottle,
 )
@@ -121,7 +123,11 @@ class ClipRequestViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):
                 'details': str(e)
             }, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=False, methods=['get'])
+    @action(
+        detail=False,
+        methods=['get'],
+        throttle_classes=(EmailBurstThrottle, EmailHourlyThrottle),
+    )
     def send_clip_to_email(self,request):
         """
         Send email to the user with the clip request details

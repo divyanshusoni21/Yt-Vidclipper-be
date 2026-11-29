@@ -44,6 +44,20 @@ class SpeedEditHourlyThrottle(IpRateThrottle):
     rate = "10/hour"
 
 
+class EmailBurstThrottle(IpRateThrottle):
+    """Short-window burst throttle (4/min) for clip email delivery requests."""
+
+    scope = "email_burst"
+    rate = "4/min"
+
+
+class EmailHourlyThrottle(IpRateThrottle):
+    """Sustained hourly throttle (15/hour) for clip email delivery requests."""
+
+    scope = "email_hourly"
+    rate = "15/hour"
+
+
 class CreateActionThrottleMixin:
     """Apply `create_throttle_class` to the `create` action of a viewset. leaving other actions unthrottled."""
 
