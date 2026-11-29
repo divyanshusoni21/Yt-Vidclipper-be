@@ -22,26 +22,40 @@ class ClipBurstThrottle(IpRateThrottle):
     """Short-window burst throttle (3/min) for heavy video processing requests."""
 
     scope = "clip_burst"
-    rate = "3/min"  # Allow 3 requests per minute for bursty actions
+    rate = "2/min"  # Allow 2 requests per minute for bursty actions
 
 
 class ClipHourlyThrottle(IpRateThrottle):
     """Sustained hourly throttle (15/hour) for heavy video processing requests."""
 
     scope = "clip_hourly"
-    rate = "15/hour"  # Allow 15 requests per hour for sustained actions
+    rate = "10/hour"  # Allow 10 requests per hour for sustained actions
 
 class SpeedEditBurstThrottle(IpRateThrottle):
     """Short-window burst throttle (3/min) for heavy video processing requests."""
 
     scope = "speed_edit_burst"
-    rate = "5/min"
+    rate = "2/min"
 
 class SpeedEditHourlyThrottle(IpRateThrottle):
     """Sustained hourly throttle (15/hour) for heavy video processing requests."""
 
     scope = "speed_edit_hourly"
-    rate = "20/hour"
+    rate = "10/hour"
+
+
+class EmailBurstThrottle(IpRateThrottle):
+    """Short-window burst throttle (4/min) for clip email delivery requests."""
+
+    scope = "email_burst"
+    rate = "4/min"
+
+
+class EmailHourlyThrottle(IpRateThrottle):
+    """Sustained hourly throttle (15/hour) for clip email delivery requests."""
+
+    scope = "email_hourly"
+    rate = "15/hour"
 
 
 class CreateActionThrottleMixin:

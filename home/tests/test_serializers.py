@@ -140,6 +140,28 @@ class ClipRequestSerializerTest(TestCase):
         self.assertEqual(len(serializedData["clips"]), 1)
         self.assertEqual(serializedData["clips"][0]["resolution"], "720p")
 
+    @patch("home.serializers.frontendDomain", "https://clips.example.com/")
+    def test_clip_shareable_url_uses_frontend_domain(self):
+        # Verify nested clip objects include a normalized shareable_url built from frontendDomain
+        clipRequest = ClipRequest.objects.create(
+            youtube_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_time=datetime.time(0, 0, 10),
+            end_time=datetime.time(0, 0, 25),
+        )
+        clipObj = Clip.objects.create(
+            clip_request=clipRequest,
+            clip="clips/test/720p.mp4",
+            resolution=CLIP_RESOLUTION.RES_720P,
+            size=1.2,
+            duration=15,
+        )
+
+        serializedData = ClipRequestSerializer(clipRequest).data
+        self.assertEqual(
+            serializedData["clips"][0]["shareable_url"],
+            f"https://clips.example.com/clip/{clipObj.id}",
+        )
+
 
 @override_settings(MEDIA_ROOT=tempfile.gettempdir())
 class SpeedEditRequestSerializerTest(TestCase):

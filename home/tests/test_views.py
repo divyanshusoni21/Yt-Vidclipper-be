@@ -106,6 +106,25 @@ class ClipRequestViewSetTest(APITestCase):
         for excludedKey in ("processing_log", "rq_job_id", "proxy"):
             self.assertNotIn(excludedKey, validRes.data)
 
+    @patch("home.serializers.frontendDomain", "https://clips.example.com")
+    def test_task_status_returns_shareable_url_for_each_clip(self):
+        # task_status should include a frontend shareable_url for every clip on the request
+        clipObj = Clip.objects.create(
+            clip_request=self.clipRequest,
+            clip="clips/test/720p.mp4",
+            resolution=CLIP_RESOLUTION.RES_720P,
+            size=1.5,
+            duration=15,
+        )
+        url = reverse("clip-request-task-status")
+        response = self.client.get(url, {"clip_request_id": str(self.clipRequest.id)})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["clips"]), 1)
+        self.assertEqual(
+            response.data["clips"][0]["shareable_url"],
+            f"https://clips.example.com/clip/{clipObj.id}",
+        )
+
     @patch("home.views.sendMail")
     def test_send_clip_to_email_validates_state_and_creates_user_on_success(self, mockSendMail):
         url = reverse("clip-request-send-clip-to-email")
@@ -135,6 +154,65 @@ class ClipRequestViewSetTest(APITestCase):
         self.assertIsNotNone(self.clipRequest.user)
         self.assertEqual(self.clipRequest.user.email, "newuser@example.com")
         mockSendMail.assert_called_once()
+
+
+class ClipViewSetTest(APITestCase):
+    """Tests for ClipViewSet single-clip lookup used by the shareable player page."""
+
+    def setUp(self):
+        self.tempMediaDir = tempfile.mkdtemp()
+        self.overrideMedia = override_settings(MEDIA_ROOT=self.tempMediaDir)
+        self.overrideMedia.enable()
+
+        self.clipRequest = ClipRequest.objects.create(
+            youtube_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_time=datetime.time(0, 0, 10),
+            end_time=datetime.time(0, 0, 20),
+        )
+
+    def tearDown(self):
+        self.overrideMedia.disable()
+        shutil.rmtree(self.tempMediaDir, ignore_errors=True)
+
+    @patch("home.serializers.frontendDomain", "https://clips.example.com")
+    def test_retrieve_clip_returns_playback_data_when_file_exists(self):
+        clipFile = SimpleUploadedFile("720p.mp4", b"fake-mp4-content", content_type="video/mp4")
+        clipObj = Clip.objects.create(
+            clip_request=self.clipRequest,
+            clip=clipFile,
+            resolution=CLIP_RESOLUTION.RES_720P,
+            size=1.2,
+            duration=10,
+        )
+        url = reverse("clip-detail", kwargs={"pk": str(clipObj.id)})
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], str(clipObj.id))
+        self.assertEqual(response.data["resolution"], CLIP_RESOLUTION.RES_720P)
+        self.assertEqual(
+            response.data["shareable_url"],
+            f"https://clips.example.com/clip/{clipObj.id}",
+        )
+        self.assertIn("/media/", response.data["clip"])
+
+    def test_retrieve_clip_handles_invalid_missing_and_expired_clips(self):
+        # Malformed UUID returns 400
+        invalidUrl = reverse("clip-detail", kwargs={"pk": "not-a-uuid"})
+        self.assertEqual(self.client.get(invalidUrl).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Unknown UUID returns 404
+        notFoundUrl = reverse("clip-detail", kwargs={"pk": str(uuid.uuid4())})
+        self.assertEqual(self.client.get(notFoundUrl).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Clip row whose file was removed from disk returns 404
+        expiredClip = Clip.objects.create(
+            clip_request=self.clipRequest,
+            clip="clips/missing/720p.mp4",
+            resolution=CLIP_RESOLUTION.RES_720P,
+        )
+        expiredUrl = reverse("clip-detail", kwargs={"pk": str(expiredClip.id)})
+        self.assertEqual(self.client.get(expiredUrl).status_code, status.HTTP_404_NOT_FOUND)
 
 
 class DownloadClipViewSetTest(APITestCase):
@@ -568,3 +646,66 @@ class MediaProcessThrottlingTest(APITestCase):
         for _ in range(4):
             res = self.client.post(clipUrl, self.clipPayload, format="json")
             self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+    @patch("home.views.sendMail")
+    def test_email_burst_limit_blocks_fifth_request_without_affecting_polling(self, mockSendMail):
+        # Email delivery allows 4/min; 5th returns 429 while status polling remains accessible
+        self.clipRequest.status = CLIP_STATUS_CHOICES.COMPLETED
+        self.clipRequest.save(update_fields=["status"])
+        emailUrl = reverse("clip-request-send-clip-to-email")
+        emailParams = {"email": "user@example.com", "clip_request_id": str(self.clipRequest.id)}
+
+        for _ in range(4):
+            self.assertEqual(
+                self.client.get(emailUrl, emailParams).status_code,
+                status.HTTP_200_OK,
+            )
+
+        blockedEmailRes = self.client.get(emailUrl, emailParams)
+        self.assertEqual(blockedEmailRes.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertIn("Retry-After", blockedEmailRes.headers)
+
+        statusRes = self.client.get(
+            reverse("clip-request-task-status"),
+            {"clip_request_id": str(self.clipRequest.id)},
+        )
+        self.assertEqual(statusRes.status_code, status.HTTP_200_OK)
+
+    @patch("home.views.sendMail")
+    def test_email_hourly_limit_blocks_sixteenth_request_across_minutes(self, mockSendMail):
+        # Send 15 email requests spaced >60s apart in batches <=4; 16th must hit the 15/hour cap
+        self.clipRequest.status = CLIP_STATUS_CHOICES.COMPLETED
+        self.clipRequest.save(update_fields=["status"])
+        emailUrl = reverse("clip-request-send-clip-to-email")
+        emailParams = {"email": "user@example.com", "clip_request_id": str(self.clipRequest.id)}
+        fakeClock = {"now": 3_000_000.0}
+
+        def current_time():
+            return fakeClock["now"]
+
+        with (
+            patch("home.throttles.EmailBurstThrottle.timer", side_effect=current_time),
+            patch("home.throttles.EmailHourlyThrottle.timer", side_effect=current_time),
+        ):
+            for batchSize in (4, 4, 4, 3):
+                for _ in range(batchSize):
+                    res = self.client.get(emailUrl, emailParams)
+                    self.assertEqual(res.status_code, status.HTTP_200_OK)
+                # Advance >60s after each batch so the 4/min burst resets before hitting 15/hour
+                fakeClock["now"] += 70.0
+
+            blockedRes = self.client.get(emailUrl, emailParams)
+            self.assertEqual(blockedRes.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    @override_settings(ENABLE_RATE_LIMIT=False)
+    @patch("home.views.sendMail")
+    def test_email_rate_limit_can_be_disabled_via_setting(self, mockSendMail):
+        # When ENABLE_RATE_LIMIT is False, email requests beyond 4/min are not throttled
+        self.clipRequest.status = CLIP_STATUS_CHOICES.COMPLETED
+        self.clipRequest.save(update_fields=["status"])
+        emailUrl = reverse("clip-request-send-clip-to-email")
+        emailParams = {"email": "user@example.com", "clip_request_id": str(self.clipRequest.id)}
+
+        for _ in range(5):
+            res = self.client.get(emailUrl, emailParams)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
