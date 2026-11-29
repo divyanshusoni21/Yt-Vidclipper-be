@@ -1,28 +1,38 @@
 import os
+import traceback
+import uuid
 
-from django.http import  FileResponse
 from django.db import transaction
-from yt_helper.settings import logger
-from rest_framework import viewsets, status, generics
+from django.http import FileResponse
+from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
 
-from .models import CLIP_STATUS_CHOICES, Clip, ClipRequest, SpeedEditRequest, User
-from .serializers import ClipRequestSerializer, SpeedEditRequestSerializer
-
-from utility.functions import runSerializer
+from utility.functions import format_validation_errors, runSerializer, sendMail
 from utility.variables import defaultPassword
 from yt_helper.celery import app as celery_app
-import traceback
-from utility.functions import sendMail, format_validation_errors
+from yt_helper.settings import logger
+
+from .models import CLIP_STATUS_CHOICES, Clip, ClipRequest, SpeedEditRequest, User
+from .serializers import (
+    ClipRequestSerializer,
+    ClipSerializer,
+    SpeedEditRequestSerializer,
+)
 from .tasks import (
     cleanup_cancelled_dir_task,
     cleanup_old_files,
     process_clip_task,
     process_speed_edit_task,
 )
-from .throttles import CreateActionThrottleMixin, ClipBurstThrottle,ClipHourlyThrottle,SpeedEditBurstThrottle,SpeedEditHourlyThrottle
+from .throttles import (
+    ClipBurstThrottle,
+    ClipHourlyThrottle,
+    CreateActionThrottleMixin,
+    SpeedEditBurstThrottle,
+    SpeedEditHourlyThrottle,
+)
 from .utils import update_obj_status
 
 
@@ -97,11 +107,11 @@ class ClipRequestViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):
             if not clipRequestId:
                 raise Exception('clip_request_id parameter is required')
             
-            clipRequest = ClipRequest.objects.get(id=clipRequestId)
+            clipRequest = ClipRequest.objects.filter(id=clipRequestId).select_related('video_info').first()
             if not clipRequest:
                 raise Exception(f"Clip request not found: {clipRequestId}")
 
-            serializer = ClipRequestSerializer(clipRequest,context={'request': request, 'exclude_fields':["processing_log","rq_job_id","proxy"]})
+            serializer = ClipRequestSerializer(clipRequest,context={'request': request, 'exclude_fields':["processing_log","rq_job_id","proxy","user","updated_at","is_active",]})
             return Response(serializer.data)
             
         except Exception as e:
@@ -284,6 +294,64 @@ class DownloadClipViewSet(viewsets.ViewSet):
             fileName = f"{video_title}_{speed_factor}x.mp4"
 
         return fileName
+
+
+class ClipViewSet(viewsets.ViewSet):
+    """
+    Read-only ViewSet for fetching a single generated clip by ID.
+    Used by the public shareable clip player page.
+    """
+    permission_classes = (AllowAny,)
+
+    def retrieve(self, request, pk=None):
+        """
+        Return clip playback URL and metadata when the clip exists and its file is on disk.
+        """
+        # Validate UUID upfront so malformed IDs return 400 instead of a DB cast error.
+        try:
+            uuid.UUID(str(pk))
+        except (ValueError, TypeError):
+            return Response(
+                {'error': 'Invalid clip ID'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        clipObj = Clip.objects.filter(id=pk, is_active=True).first()
+        if not clipObj:
+            return Response(
+                {'error': 'Clip not found'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Retention cleanup removes MP4 files on disk while DB rows remain, so verify file availability.
+        try:
+            fullFilePath = clipObj.clip.path if clipObj.clip else ''
+            hasValidFile = (
+                bool(fullFilePath)
+                and os.path.exists(fullFilePath)
+                and os.path.getsize(fullFilePath) > 0
+            )
+        except (OSError, ValueError) as exc:
+            logger.error(f"Error inspecting clip file {pk}: {exc}")
+            return Response(
+                {'error': 'Failed to access clip file'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        if not hasValidFile:
+            return Response(
+                {'error': 'This clip has expired or is no longer available.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        serializer = ClipSerializer(
+            clipObj,
+            context={
+                'request': request,
+                'fields': ['id', 'clip', 'size', 'resolution', 'duration', 'shareable_url'],
+            },
+        )
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 class SpeedEditViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):

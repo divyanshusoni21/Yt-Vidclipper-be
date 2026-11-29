@@ -1,10 +1,18 @@
-from .views import ClipRequestViewSet, DownloadClipViewSet, SpeedEditViewSet, CancelRequestViewSet, CleanupOldFilesViewSet
+from django.urls import include, path
 from rest_framework.routers import DefaultRouter
-from django.urls import path, include
 
+from .views import (
+    CancelRequestViewSet,
+    CleanupOldFilesViewSet,
+    ClipRequestViewSet,
+    ClipViewSet,
+    DownloadClipViewSet,
+    SpeedEditViewSet,
+)
 
 router = DefaultRouter()
 router.register('clip-request', ClipRequestViewSet, basename='clip-request')
+router.register('clip', ClipViewSet, basename='clip')
 router.register('download-clip', DownloadClipViewSet, basename='download-clip')
 router.register('speed-edit', SpeedEditViewSet, basename='speed-edit')
 

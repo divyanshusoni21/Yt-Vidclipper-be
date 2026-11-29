@@ -1,9 +1,15 @@
 from rest_framework import serializers
 
-from utility.mixins import FieldMixin
-from .models import ClipRequest,  VideoDetail, Clip,User, SpeedEditRequest
 from utility.functions import time_to_seconds
-from utility.variables import maxSpeedEditBytes,minClipDurationInSec,maxClipDurationInSec
+from utility.mixins import FieldMixin
+from utility.variables import (
+    frontendDomain,
+    maxClipDurationInSec,
+    maxSpeedEditBytes,
+    minClipDurationInSec,
+)
+
+from .models import Clip, ClipRequest, SpeedEditRequest, User, VideoDetail
 
 
 class UserSerializer(FieldMixin,serializers.ModelSerializer):
@@ -14,7 +20,7 @@ class UserSerializer(FieldMixin,serializers.ModelSerializer):
 
 
 
-class VideoDetailSerializer(serializers.ModelSerializer):
+class VideoDetailSerializer(FieldMixin,serializers.ModelSerializer):
     """Serializer for VideoDetail model"""
     
     class Meta:
@@ -23,13 +29,23 @@ class VideoDetailSerializer(serializers.ModelSerializer):
         read_only_fields = ('id', 'created_at', 'updated_at')
 
 
-class ClipSerializer(serializers.ModelSerializer):
+class ClipSerializer(FieldMixin,serializers.ModelSerializer):
     """Serializer for Clip model"""
-    
+
+    shareable_url = serializers.SerializerMethodField()
+
     class Meta:
         model = Clip
         fields = '__all__'
         read_only_fields = ('id', 'created_at', 'updated_at')
+
+    def get_shareable_url(self, obj):
+        """Build the frontend shareable URL for playing and downloading this clip."""
+        if not getattr(obj, 'id', None):
+            return None
+        # Strip trailing slash so joining /clip/<id> never produces double slashes.
+        baseDomain = (frontendDomain or '').strip().rstrip('/')
+        return f"{baseDomain}/clip/{obj.id}"
 
     
 
@@ -99,7 +115,12 @@ class ClipRequestSerializer(FieldMixin, serializers.ModelSerializer):
     
     def get_clips(self,obj):
         clips = obj.clips.all()
-        return ClipSerializer(clips, many=True,context=self.context).data
+        # Copy context so nested clip field filtering does not mutate parent serializer context.
+        clipContext = {
+            **self.context,
+            'fields': ["id", "clip", "size", "resolution", "shareable_url"],
+        }
+        return ClipSerializer(clips, many=True, context=clipContext).data
 
     def to_representation(self, instance):
         """
@@ -118,7 +139,7 @@ class ClipRequestSerializer(FieldMixin, serializers.ModelSerializer):
         data['clip_duration'] = clipDuration
 
         if "video_info" in data and data["video_info"] is not None:
-            data["video_info"] = VideoDetailSerializer(instance.video_info).data
+            data["video_info"] = VideoDetailSerializer(instance.video_info,context={"fields":["video_title"]}).data
 
         return data
 

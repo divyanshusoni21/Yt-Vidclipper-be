@@ -106,6 +106,25 @@ class ClipRequestViewSetTest(APITestCase):
         for excludedKey in ("processing_log", "rq_job_id", "proxy"):
             self.assertNotIn(excludedKey, validRes.data)
 
+    @patch("home.serializers.frontendDomain", "https://clips.example.com")
+    def test_task_status_returns_shareable_url_for_each_clip(self):
+        # task_status should include a frontend shareable_url for every clip on the request
+        clipObj = Clip.objects.create(
+            clip_request=self.clipRequest,
+            clip="clips/test/720p.mp4",
+            resolution=CLIP_RESOLUTION.RES_720P,
+            size=1.5,
+            duration=15,
+        )
+        url = reverse("clip-request-task-status")
+        response = self.client.get(url, {"clip_request_id": str(self.clipRequest.id)})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["clips"]), 1)
+        self.assertEqual(
+            response.data["clips"][0]["shareable_url"],
+            f"https://clips.example.com/clip/{clipObj.id}",
+        )
+
     @patch("home.views.sendMail")
     def test_send_clip_to_email_validates_state_and_creates_user_on_success(self, mockSendMail):
         url = reverse("clip-request-send-clip-to-email")
@@ -135,6 +154,65 @@ class ClipRequestViewSetTest(APITestCase):
         self.assertIsNotNone(self.clipRequest.user)
         self.assertEqual(self.clipRequest.user.email, "newuser@example.com")
         mockSendMail.assert_called_once()
+
+
+class ClipViewSetTest(APITestCase):
+    """Tests for ClipViewSet single-clip lookup used by the shareable player page."""
+
+    def setUp(self):
+        self.tempMediaDir = tempfile.mkdtemp()
+        self.overrideMedia = override_settings(MEDIA_ROOT=self.tempMediaDir)
+        self.overrideMedia.enable()
+
+        self.clipRequest = ClipRequest.objects.create(
+            youtube_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            start_time=datetime.time(0, 0, 10),
+            end_time=datetime.time(0, 0, 20),
+        )
+
+    def tearDown(self):
+        self.overrideMedia.disable()
+        shutil.rmtree(self.tempMediaDir, ignore_errors=True)
+
+    @patch("home.serializers.frontendDomain", "https://clips.example.com")
+    def test_retrieve_clip_returns_playback_data_when_file_exists(self):
+        clipFile = SimpleUploadedFile("720p.mp4", b"fake-mp4-content", content_type="video/mp4")
+        clipObj = Clip.objects.create(
+            clip_request=self.clipRequest,
+            clip=clipFile,
+            resolution=CLIP_RESOLUTION.RES_720P,
+            size=1.2,
+            duration=10,
+        )
+        url = reverse("clip-detail", kwargs={"pk": str(clipObj.id)})
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], str(clipObj.id))
+        self.assertEqual(response.data["resolution"], CLIP_RESOLUTION.RES_720P)
+        self.assertEqual(
+            response.data["shareable_url"],
+            f"https://clips.example.com/clip/{clipObj.id}",
+        )
+        self.assertIn("/media/", response.data["clip"])
+
+    def test_retrieve_clip_handles_invalid_missing_and_expired_clips(self):
+        # Malformed UUID returns 400
+        invalidUrl = reverse("clip-detail", kwargs={"pk": "not-a-uuid"})
+        self.assertEqual(self.client.get(invalidUrl).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Unknown UUID returns 404
+        notFoundUrl = reverse("clip-detail", kwargs={"pk": str(uuid.uuid4())})
+        self.assertEqual(self.client.get(notFoundUrl).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Clip row whose file was removed from disk returns 404
+        expiredClip = Clip.objects.create(
+            clip_request=self.clipRequest,
+            clip="clips/missing/720p.mp4",
+            resolution=CLIP_RESOLUTION.RES_720P,
+        )
+        expiredUrl = reverse("clip-detail", kwargs={"pk": str(expiredClip.id)})
+        self.assertEqual(self.client.get(expiredUrl).status_code, status.HTTP_404_NOT_FOUND)
 
 
 class DownloadClipViewSetTest(APITestCase):
