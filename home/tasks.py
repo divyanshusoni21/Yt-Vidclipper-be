@@ -53,7 +53,6 @@ from .utils import (
     retry_jitter=True,
     soft_time_limit=3*60, # 3min
     time_limit=4*60, # 4min
-
 )
 def process_clip_task(self, clipRequestId: str) -> bool:
     """
