@@ -2,7 +2,7 @@ from typing import ClassVar
 
 from django.contrib import admin
 
-from .models import Blog, BlogMedia
+from .models import Blog, BlogMedia, PortfolioVideo
 
 
 class BlogMediaInline(admin.TabularInline):
@@ -47,5 +47,17 @@ class BlogMediaAdmin(admin.ModelAdmin):
     list_display = ("id", "slug", "blog", "media_type", "caption", "order", "created_at")
     list_filter = ("media_type", "blog")
     search_fields = ("slug", "caption", "blog__title")
+    ordering = ("-created_at",)
+    list_per_page = 20
+
+
+@admin.register(PortfolioVideo)
+class PortfolioVideoAdmin(admin.ModelAdmin):
+    """
+    Admin configuration for managing dynamic Mux playback IDs for portfolio video tabs.
+    """
+    list_display = ("title", "slug", "playback_id", "is_active", "updated_at")
+    list_filter = ("is_active",)
+    search_fields = ("title", "slug", "playback_id")
     ordering = ("-created_at",)
     list_per_page = 20

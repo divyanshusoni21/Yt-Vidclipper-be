@@ -190,3 +190,42 @@ class BlogMedia(UUIDMixin):
 
     def __str__(self):
         return f"{self.media_type.title()} ({self.slug}) for {self.blog.title}"
+
+
+class PortfolioVideo(UUIDMixin):
+    """
+    Stores Mux video playback IDs mapped by a stable slug so portfolio tabs
+    can load and update embedded videos dynamically without frontend redeploys.
+    """
+    slug = models.SlugField(
+        max_length=100,
+        unique=True,
+        db_index=True,
+        help_text="Unique identifier matching the frontend tab (e.g., yt-vidclipper, video_intro)",
+    )
+    title = models.CharField(
+        max_length=255,
+        help_text="Human-readable label for managing this video in Django Admin",
+    )
+    playback_id = models.CharField(
+        max_length=255,
+        help_text="Mux playback ID used to build https://player.mux.com/<playback_id>",
+    )
+
+    class Meta:
+        ordering = ("created_at",)
+        verbose_name = "Portfolio Video"
+        verbose_name_plural = "Portfolio Videos"
+
+    def save(self, *args, **kwargs):
+        """
+        Trim accidental whitespace from slug and playback_id before saving.
+        """
+        if self.slug:
+            self.slug = self.slug.strip()
+        if self.playback_id:
+            self.playback_id = self.playback_id.strip()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.title} ({self.slug})"

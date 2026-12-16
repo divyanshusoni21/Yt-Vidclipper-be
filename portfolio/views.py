@@ -1,12 +1,12 @@
 from django.core.cache import cache
-from rest_framework import viewsets
+from rest_framework import mixins, viewsets
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from utility.pagination import StandardResultsSetPagination
 
-from .models import Blog
-from .serializers import BlogSerializer
+from .models import Blog, PortfolioVideo
+from .serializers import BlogSerializer, PortfolioVideoSerializer
 
 
 class BlogViewSet(viewsets.ReadOnlyModelViewSet):
@@ -77,5 +77,36 @@ class BlogViewSet(viewsets.ReadOnlyModelViewSet):
 
         response = super().retrieve(request, *args, **kwargs)
         # Cache detail for 24 hours (invalidated on Blog/BlogMedia save/delete)
+        cache.set(cacheKey, response.data, timeout=86400)
+        return response
+
+
+class PortfolioVideoViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+    """
+    Public, list-only ViewSet serving Mux playback IDs for portfolio video tabs.
+    Unpaginated so the frontend can fetch all active video IDs in a single request
+    (GET /api/portfolio/videos/).
+    """
+    permission_classes = (AllowAny,)
+    serializer_class = PortfolioVideoSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        """
+        Return only active portfolio videos in creation order.
+        """
+        return PortfolioVideo.objects.filter(is_active=True).order_by("created_at")
+
+    def list(self, request, *args, **kwargs):
+        """
+        Serve the full list of active video playback IDs from Redis cache when available.
+        """
+        cacheKey = "portfolio:videos:list"
+        cachedResponse = cache.get(cacheKey)
+        if cachedResponse is not None:
+            return Response(cachedResponse)
+
+        response = super().list(request, *args, **kwargs)
+        # Cache list for 24 hours (invalidated by PortfolioVideo save/delete signals)
         cache.set(cacheKey, response.data, timeout=86400)
         return response

@@ -2,7 +2,7 @@ from rest_framework import serializers
 
 from utility.mixins import FieldMixin
 
-from .models import Blog, BlogMedia
+from .models import Blog, BlogMedia, PortfolioVideo
 
 
 class BlogMediaSerializer(serializers.ModelSerializer):
@@ -84,3 +84,21 @@ class BlogSerializer(FieldMixin, serializers.ModelSerializer):
             data["content"] = content
 
         return data
+
+
+class PortfolioVideoSerializer(serializers.ModelSerializer):
+    """
+    Serializer for public portfolio Mux video entries.
+    Exposes the slug and Mux playback_id so the frontend can build player iframe URLs.
+    """
+
+    class Meta:
+        model = PortfolioVideo
+        fields = (
+            "id",
+            "slug",
+            "title",
+            "playback_id",
+            "updated_at",
+        )
+        read_only_fields = ("id", "updated_at")

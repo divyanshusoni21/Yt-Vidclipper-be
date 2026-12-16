@@ -2,7 +2,7 @@ from django.core.cache import cache
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 
-from .models import Blog, BlogMedia
+from .models import Blog, BlogMedia, PortfolioVideo
 
 
 def invalidate_blog_cache(blogSlug):
@@ -43,3 +43,13 @@ def handle_blog_media_cache_invalidation(sender, instance, **kwargs):
     """
     if instance.blog and instance.blog.slug:
         invalidate_blog_cache(instance.blog.slug)
+
+
+@receiver(post_save, sender=PortfolioVideo)
+@receiver(post_delete, sender=PortfolioVideo)
+def handle_portfolio_video_cache_invalidation(sender, instance, **kwargs):
+    """
+    Clear the cached portfolio video list in Redis whenever a PortfolioVideo
+    is saved or deleted so playback ID updates appear immediately.
+    """
+    cache.delete("portfolio:videos:list")
