@@ -136,7 +136,7 @@ class ClipRequestSerializerTest(TestCase):
 
         serializedData = ClipRequestSerializer(clipRequest).data
         self.assertEqual(serializedData["clip_duration"], 35)
-        self.assertEqual(serializedData["video_info"]["video_id"], "dQw4w9WgXcQ")
+        self.assertEqual(serializedData["video_info"]["video_title"], "Test Title")
         self.assertEqual(len(serializedData["clips"]), 1)
         self.assertEqual(serializedData["clips"][0]["resolution"], "720p")
 
@@ -227,6 +227,30 @@ class SpeedEditRequestSerializerTest(TestCase):
 
         self.assertTrue(speedEditRequest.is_active)
         self.assertEqual(speedEditRequest.original_size, 2.0)
+
+    def test_create_ignores_read_only_server_managed_fields(self):
+        # Clients must not be able to forge status, rq_job_id, output metrics, or errors on POST
+        serializer = SpeedEditRequestSerializer(
+            data={
+                "source_clip": self.clipObj.id,
+                "speed_factor": 1.5,
+                "status": "completed",
+                "rq_job_id": "forged-job-id",
+                "output_size": 999.0,
+                "output_duration": 120,
+                "processing_time": 0.1,
+                "error_message": "forged",
+            }
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        speedEditRequest = serializer.save()
+
+        self.assertEqual(speedEditRequest.status, "pending")
+        self.assertIsNone(speedEditRequest.rq_job_id)
+        self.assertIsNone(speedEditRequest.output_size)
+        self.assertIsNone(speedEditRequest.output_duration)
+        self.assertIsNone(speedEditRequest.processing_time)
+        self.assertIsNone(speedEditRequest.error_message)
 
     def test_to_representation_embeds_nested_source_clip(self):
         # Serialized representation should expand source_clip into full ClipSerializer object

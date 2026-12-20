@@ -1,20 +1,23 @@
 import os
 import traceback
 import uuid
+from urllib.parse import quote
 
+from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
 from django.db import transaction
-from django.http import FileResponse
-from rest_framework import generics, status, viewsets
+from django.http import FileResponse, HttpResponse
+from django.utils.http import content_disposition_header
+from rest_framework import generics, mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
-
 from utility.functions import format_validation_errors, runSerializer, sendMail
-from utility.variables import defaultPassword
 from yt_helper.celery import app as celery_app
 from yt_helper.settings import logger
 
-from .models import CLIP_STATUS_CHOICES, Clip, ClipRequest, SpeedEditRequest, User
+from .models import CLIP_STATUS_CHOICES, Clip, ClipRequest, SpeedEditRequest
 from .serializers import (
     ClipRequestSerializer,
     ClipSerializer,
@@ -22,7 +25,6 @@ from .serializers import (
 )
 from .tasks import (
     cleanup_cancelled_dir_task,
-    cleanup_old_files,
     process_clip_task,
     process_speed_edit_task,
 )
@@ -38,26 +40,14 @@ from .throttles import (
 from .utils import update_obj_status
 
 
-class ClipRequestViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):
+class ClipRequestViewSet(CreateActionThrottleMixin, mixins.CreateModelMixin, viewsets.GenericViewSet):
     """
-    ViewSet for managing clip requests with full CRUD operations
-    Follows established patterns with proper error handling and logging
+    ViewSet for creating clip requests, polling task status, and emailing completed clips.
+
     """
     queryset = ClipRequest.objects.all()
     serializer_class = ClipRequestSerializer
     create_throttle_classes = [ClipBurstThrottle, ClipHourlyThrottle]
-
-    def get_serializer_context(self):
-        """
-        Add field exclusion context for different actions
-        """
-        context = super().get_serializer_context()
-        
-        # Exclude sensitive fields in list view
-        if self.action == 'list':
-            context['exclude_fields'] = ['processing_log', 'error_message']
-        
-        return context
 
     def create(self, request, *args, **kwargs):
         """
@@ -136,6 +126,12 @@ class ClipRequestViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):
             email = request.GET.get('email')
             if not email :
                 raise Exception('User email is required')
+            
+            # Validate email syntax before queuing an outbound Brevo request.
+            try:
+                validate_email(email)
+            except DjangoValidationError:
+                return Response({'error': 'Invalid email address'}, status=status.HTTP_400_BAD_REQUEST)
 
             clipRequestId = request.GET.get('clip_request_id')
             if not clipRequestId:
@@ -149,24 +145,7 @@ class ClipRequestViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):
             if clipRequest.status != CLIP_STATUS_CHOICES.COMPLETED:
                 raise Exception(f"Cannot send email: clip request is in {clipRequest.status.upper()} state")
             
-            user = User.objects.filter(email__iexact=email).first()
-                    
-            if not user:
-                # Create user with default password
-                user = User(
-                    username=email.split('@')[0],
-                    email=email,
-                    is_verified=True,
-                )
-                user.set_password(defaultPassword)
-                user.save()
-
-            
-            if not clipRequest.user: 
-                clipRequest.user = user
-                clipRequest.save(update_fields=['user'])
-            
-            # send email to the user with the clip request details
+            # send email to the user with the clip request details without creating a User record
             clipRequestSerializedData = ClipRequestSerializer(clipRequest,context={'request': request}).data
             
             email_body = {
@@ -187,91 +166,11 @@ class ClipRequestViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):
 
 class DownloadClipViewSet(viewsets.ViewSet):
     """
-    ViewSet for secure file download with proper headers
-    Handles clip file serving with validation and error handling
+    ViewSet for secure file download with proper headers.
+    Offloads byte streaming to Nginx via X-Accel-Redirect in production, with a FileResponse fallback for local dev.
     """
     permission_classes = [AllowAny]
 
-    def retrieve(self, request, pk=None):
-        """
-        Download clip file
-        """
-        try:
-            logger.info(f"Download request for clip {pk}")
-            fileType = request.query_params.get('file_type','clip')
-
-            
-            if fileType.lower() not in ["clip","speed_edit"]:
-                raise Exception(f"Invalid file type: {fileType}")
-            
-            fileObj = None
-            fullFilePath = ""
-            if fileType == "clip":
-                # Get the clip object
-                try:
-                    fileObj = Clip.objects.get(id=pk)
-                    fullFilePath = fileObj.clip.path
-                except Clip.DoesNotExist:
-                    raise Exception(f"Clip request not found: {pk}")
-            elif fileType == "speed_edit":
-                # Get the speed edit object
-                try:
-                    fileObj = SpeedEditRequest.objects.get(id=pk)
-                    fullFilePath = fileObj.output_video.path
-                except SpeedEditRequest.DoesNotExist:
-                    raise Exception(f"Speed edit request not found: {pk}")
-
-            
-            # Validate file existence
-            if not os.path.exists(fullFilePath):
-                raise Exception(f"File not found on disk: {fullFilePath}")
-                
-            # Validate file size
-            try:
-                fileSize = os.path.getsize(fullFilePath)
-                if fileSize == 0:
-                    raise Exception(f"Empty file found: {fullFilePath}")
-                    
-            except OSError as e:
-                raise Exception(f"Error accessing file {fullFilePath}: {str(e)}")
-            
-            # Generate appropriate filename
-            filename = self._generate_download_filename(fileObj,fileType)
-            
-            try:
-                # Create file response with proper headers
-                response = FileResponse(
-                    open(fullFilePath, 'rb'),
-                    content_type='video/mp4',
-                    as_attachment=True,
-                    filename=filename
-                )
-                
-                # Add additional security headers
-                response['Content-Length'] = fileSize
-                response['Cache-Control'] = 'no-cache, no-store, must-revalidate'
-                response['Pragma'] = 'no-cache'
-                response['Expires'] = '0'
-                
-                # Add CORS headers if needed
-                response['Access-Control-Allow-Origin'] = '*'
-                response['Access-Control-Expose-Headers'] = 'Content-Disposition'
-                
-                logger.info(f"SuccessfulS serving file {filename}, id : {pk} ")
-                       
-                return response
-                
-            except IOError as e:
-                raise Exception(f"Error reading file {fullFilePath}: {str(e)}")
-
-                
-        except Exception as e:
-            logger.error(f"Download failed for clip {pk}: {str(e)}")
-            return Response({
-                'error': 'Download failed',
-                'details': str(e)
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    
     def _generate_download_filename(self, clip,fileType:str="clip"):
         """
         Generate download filename based on clip request and clip resolution
@@ -301,6 +200,132 @@ class DownloadClipViewSet(viewsets.ViewSet):
 
         return fileName
 
+
+    def retrieve(self, request, pk=None):
+        """
+        Validate clip/speed-edit file availability and serve it as an MP4 download.
+        """
+        try:
+            logger.info(f"Download request for clip {pk}")
+            fileType = request.query_params.get('file_type', 'clip').lower()
+
+            if fileType not in ("clip", "speed_edit"):
+                return Response(
+                    {'error': f"Invalid file type: {fileType}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Validate UUID upfront so malformed IDs return 400 instead of a DB cast error.
+            try:
+                uuid.UUID(str(pk))
+            except (ValueError, TypeError):
+                return Response(
+                    {'error': 'Invalid file ID'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            fileObj = None
+            fileField = None
+            if fileType == "clip":
+                fileObj = Clip.objects.select_related('clip_request__video_info').filter(id=pk).first()
+                if not fileObj:
+                    return Response(
+                        {'error': 'Clip not found'},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+                fileField = fileObj.clip
+            elif fileType == "speed_edit":
+                fileObj = SpeedEditRequest.objects.filter(id=pk).first()
+                if not fileObj:
+                    return Response(
+                        {'error': 'Speed edit request not found'},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+                fileField = fileObj.output_video
+
+            if not fileField or not fileField.name:
+                return Response(
+                    {'error': 'Requested file is not available'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            fullFilePath = fileField.path
+            realMediaRoot = os.path.realpath(settings.MEDIA_ROOT)
+            realFilePath = os.path.realpath(fullFilePath)
+
+            # Reject any file path resolving outside MEDIA_ROOT before handing it to Nginx or opening it.
+            try:
+                isInsideMedia = os.path.commonpath([realFilePath, realMediaRoot]) == realMediaRoot
+            except ValueError:
+                isInsideMedia = False
+
+            if not isInsideMedia:
+                logger.warning(f"Blocked download path outside MEDIA_ROOT for {pk}")
+                return Response(
+                    {'error': 'Requested file is not available'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            # Validate file existence and non-empty size on disk without exposing internal paths to callers.
+            if not os.path.exists(realFilePath):
+                logger.warning(f"File not found on disk for {pk}: {realFilePath}")
+                return Response(
+                    {'error': 'This file has expired or is no longer available.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            fileSize = os.path.getsize(realFilePath)
+            if fileSize == 0:
+                logger.warning(f"Empty file found on disk for {pk}: {realFilePath}")
+                return Response(
+                    {'error': 'Requested file is empty or unavailable.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            filename = self._generate_download_filename(fileObj, fileType)
+
+            if getattr(settings, "USE_NGINX_ACCEL_REDIRECT", False):
+                # Return an empty response with X-Accel-Redirect so Nginx streams the MP4 from disk
+                # (with Range support and Content-Length) instead of occupying a Gunicorn worker thread.
+                relativeMediaPath = os.path.relpath(realFilePath, realMediaRoot).replace(os.sep, '/')
+                accelPrefix = getattr(settings, "NGINX_ACCEL_REDIRECT_PREFIX", "/internal_media").rstrip("/")
+                accelRedirectUrl = f"{accelPrefix}/{quote(relativeMediaPath, safe='/')}"
+
+                response = HttpResponse(content_type='video/mp4')
+                response['X-Accel-Redirect'] = accelRedirectUrl
+                response['Content-Disposition'] = content_disposition_header(
+                    as_attachment=True,
+                    filename=filename,
+                )
+            else:
+                # Local development fallback when running without an Nginx reverse proxy in front.
+                # FileResponse takes ownership of the open handle and closes it after streaming completes.
+                response = FileResponse(
+                    open(realFilePath, 'rb'),  # noqa: SIM115
+                    content_type='video/mp4',
+                    as_attachment=True,
+                    filename=filename,
+                )
+                response['Content-Length'] = fileSize
+
+            # Shared cache and CORS headers for both Nginx offload and local fallback responses.
+            response['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+            response['Pragma'] = 'no-cache'
+            response['Expires'] = '0'
+            response['Access-Control-Allow-Origin'] = '*'
+            response['Access-Control-Expose-Headers'] = 'Content-Disposition'
+
+            logger.info(f"Successfully serving file {filename}, id: {pk}")
+            return response
+
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Download failed for clip {pk}: {e!s}")
+            logger.error(traceback.format_exc())
+            return Response(
+                {'error': 'Download failed'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+    
 
 class ClipViewSet(viewsets.ViewSet):
     """
@@ -360,10 +385,10 @@ class ClipViewSet(viewsets.ViewSet):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
-class SpeedEditViewSet(CreateActionThrottleMixin, viewsets.ModelViewSet):
+class SpeedEditViewSet(CreateActionThrottleMixin, mixins.CreateModelMixin, viewsets.GenericViewSet):
     """
-    ViewSet for speed editing service
-    Allows users to upload videos or select existing clips and adjust playback speed
+    ViewSet for speed editing service.
+    Exposes  POST (create) and GET status lookup. 
     """
     queryset = SpeedEditRequest.objects.all()
     serializer_class = SpeedEditRequestSerializer
@@ -497,21 +522,3 @@ class CancelRequestViewSet(generics.GenericAPIView):
                 args=[str(requestObj.id), requestType],
                 countdown=30,
             )
-
-
-class CleanupOldFilesViewSet(generics.GenericAPIView):
-    """
-    API endpoint to trigger cleanup of old files based on retention policy
-    This can be protected or scheduled as needed
-    """
-
-    def get(self, request):
-        try:
-            cleanup_old_files.delay()
-            return Response(status=status.HTTP_200_OK)
-        except Exception as e:
-            logger.error(traceback.format_exc())
-            return Response({
-                'error': 'Failed to trigger cleanup task',
-                'details': str(e),
-            }, status=status.HTTP_400_BAD_REQUEST)

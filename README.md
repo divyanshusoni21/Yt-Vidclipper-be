@@ -72,6 +72,10 @@ CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:5173
 
 BREVO_API_KEY=your_brevo_api_key
 PROXIES=http://username:password@domain
+
+# Set True in production behind Nginx to offload MP4 downloads via X-Accel-Redirect
+USE_NGINX_ACCEL_REDIRECT=False
+NGINX_ACCEL_REDIRECT_PREFIX=/internal_media
 ```
 
 #### 2. Start All Services
@@ -323,6 +327,13 @@ Background workers must survive unexpected power loss, worker crashes, or OS kil
 ## Production Deploy Requirements (Must have)
 - Javascript runtime [deno](https://deno.com/) installed on machine.
 - Proxies bought from service providers like ([proxy-seller](https://proxy-seller.com/)). PS: ipv4 or residential proxies are recommended.
+- **Nginx `X-Accel-Redirect` video streaming:** Set `USE_NGINX_ACCEL_REDIRECT=True` in `.env` and add an `internal` location block to your Nginx server block so Nginx streams MP4 files directly from disk instead of tying up Gunicorn worker threads:
+  ```nginx
+  location /internal_media/ {
+      internal;
+      alias /path/to/yt_helper/media/;
+  }
+  ```
 
 
 ## Commands which should be run frequently

@@ -21,6 +21,7 @@ from home.models import (
     Clip,
     ClipRequest,
     SpeedEditRequest,
+    User,
     VideoDetail,
 )
 from home.views import DownloadClipViewSet
@@ -35,7 +36,7 @@ TEST_THROTTLE_CACHE = {
 
 @override_settings(CACHES=TEST_THROTTLE_CACHE)
 class ClipRequestViewSetTest(APITestCase):
-    """Tests for ClipRequestViewSet endpoints (list, create, task_status, send_clip_to_email)."""
+    """Tests for ClipRequestViewSet endpoints (create, task_status, send_clip_to_email)."""
 
     def setUp(self):
         cache.clear()
@@ -49,14 +50,14 @@ class ClipRequestViewSetTest(APITestCase):
             rq_job_id="job-111",
         )
 
-    def test_list_excludes_processing_log_and_error_message(self):
-        # List endpoint should omit verbose/internal fields via get_serializer_context
-        url = reverse("clip-request-list")
-        response = self.client.get(url)
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(response.data), 1)
-        self.assertNotIn("processing_log", response.data[0])
-        self.assertNotIn("error_message", response.data[0])
+    def test_list_and_detail_crud_methods_are_disabled(self):
+        # Only POST create + status/email actions are exposed; GET list and detail CRUD must be blocked.
+        listUrl = reverse("clip-request-list")
+        self.assertEqual(self.client.get(listUrl).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        detailUrl = f"{listUrl}{self.clipRequest.id}/"
+        self.assertEqual(self.client.get(detailUrl).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.delete(detailUrl).status_code, status.HTTP_404_NOT_FOUND)
 
     @patch("home.services.ClipProcessingService._check_ffmpeg")
     @patch("home.views.process_clip_task.delay")
@@ -126,7 +127,7 @@ class ClipRequestViewSetTest(APITestCase):
         )
 
     @patch("home.views.sendMail")
-    def test_send_clip_to_email_validates_state_and_creates_user_on_success(self, mockSendMail):
+    def test_send_clip_to_email_validates_state_and_does_not_create_user(self, mockSendMail):
         url = reverse("clip-request-send-clip-to-email")
 
         # Missing email parameter returns 400
@@ -141,18 +142,25 @@ class ClipRequestViewSetTest(APITestCase):
         self.assertEqual(pendingRes.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("PENDING", pendingRes.data["error"])
 
-        # Mark request COMPLETED and verify user creation + sendMail call
+        # Mark request COMPLETED and verify invalid email format is rejected
         self.clipRequest.status = CLIP_STATUS_CHOICES.COMPLETED
         self.clipRequest.save(update_fields=["status"])
 
+        invalidEmailRes = self.client.get(
+            url,
+            {"email": "not-an-email", "clip_request_id": str(self.clipRequest.id)},
+        )
+        self.assertEqual(invalidEmailRes.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid email dispatches sendMail without creating a User record or mutating clipRequest.user
         successRes = self.client.get(
             url,
             {"email": "newuser@example.com", "clip_request_id": str(self.clipRequest.id)},
         )
         self.assertEqual(successRes.status_code, status.HTTP_200_OK)
         self.clipRequest.refresh_from_db()
-        self.assertIsNotNone(self.clipRequest.user)
-        self.assertEqual(self.clipRequest.user.email, "newuser@example.com")
+        self.assertIsNone(self.clipRequest.user)
+        self.assertEqual(User.objects.count(), 0)
         mockSendMail.assert_called_once()
 
 
@@ -246,8 +254,9 @@ class DownloadClipViewSetTest(APITestCase):
         if fileHandle and not fileHandle.closed:
             fileHandle.close()
 
+    @override_settings(USE_NGINX_ACCEL_REDIRECT=False)
     def test_download_clip_success_and_headers(self):
-        # Valid clip file on disk should stream as video/mp4 attachment with security headers
+        # Local dev fallback streams valid clip file as video/mp4 attachment with security headers
         clipFile = SimpleUploadedFile("720p.mp4", b"fake-mp4-binary-content", content_type="video/mp4")
         clipObj = Clip.objects.create(
             clip_request=self.clipRequest,
@@ -263,6 +272,28 @@ class DownloadClipViewSetTest(APITestCase):
         self.assertEqual(response["Access-Control-Allow-Origin"], "*")
         self._close_streaming_response(response)
 
+    @override_settings(USE_NGINX_ACCEL_REDIRECT=True, NGINX_ACCEL_REDIRECT_PREFIX="/internal_media")
+    def test_download_clip_uses_nginx_x_accel_redirect_when_enabled(self):
+        # Production mode returns empty response with X-Accel-Redirect so Nginx streams bytes from disk
+        clipFile = SimpleUploadedFile("720p.mp4", b"fake-mp4-binary-content", content_type="video/mp4")
+        clipObj = Clip.objects.create(
+            clip_request=self.clipRequest,
+            clip=clipFile,
+            resolution=CLIP_RESOLUTION.RES_720P,
+        )
+        url = reverse("download-clip-detail", kwargs={"pk": str(clipObj.id)})
+        response = self.client.get(url, {"file_type": "clip"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(response["Content-Type"], "video/mp4")
+        self.assertEqual(response["X-Accel-Redirect"], f"/internal_media/{clipObj.clip.name}")
+        self.assertIn("attachment;", response["Content-Disposition"])
+        # CommonMiddleware sets Content-Length to 0 for the empty internal redirect body (not the file size)
+        self.assertEqual(response["Content-Length"], "0")
+        self.assertEqual(response["Access-Control-Expose-Headers"], "Content-Disposition")
+
+    @override_settings(USE_NGINX_ACCEL_REDIRECT=False)
     def test_download_speed_edit_success(self):
         # Valid speed_edit output video should be served when file_type=speed_edit
         outputVideo = SimpleUploadedFile("speed_1_5x.mp4", b"speed-edited-bytes", content_type="video/mp4")
@@ -278,16 +309,20 @@ class DownloadClipViewSetTest(APITestCase):
         self._close_streaming_response(response)
 
     def test_download_errors_on_invalid_type_missing_record_or_empty_file(self):
-        # Invalid file_type returns 500
+        # Invalid file_type returns 400
         invalidTypeUrl = reverse("download-clip-detail", kwargs={"pk": str(uuid.uuid4())})
         invalidRes = self.client.get(invalidTypeUrl, {"file_type": "invalid"})
-        self.assertEqual(invalidRes.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertEqual(invalidRes.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Non-existent clip ID returns 500
+        # Malformed UUID returns 400
+        malformedUuidUrl = reverse("download-clip-detail", kwargs={"pk": "not-a-uuid"})
+        self.assertEqual(self.client.get(malformedUuidUrl).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Non-existent clip ID returns 404
         notFoundRes = self.client.get(invalidTypeUrl, {"file_type": "clip"})
-        self.assertEqual(notFoundRes.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertEqual(notFoundRes.status_code, status.HTTP_404_NOT_FOUND)
 
-        # Empty (0-byte) file on disk is rejected with 500
+        # Empty (0-byte) file on disk is rejected with 404 without exposing internal paths
         emptyClipFile = SimpleUploadedFile("empty.mp4", b"", content_type="video/mp4")
         emptyClip = Clip.objects.create(
             clip_request=self.clipRequest,
@@ -296,7 +331,8 @@ class DownloadClipViewSetTest(APITestCase):
         )
         emptyUrl = reverse("download-clip-detail", kwargs={"pk": str(emptyClip.id)})
         emptyRes = self.client.get(emptyUrl, {"file_type": "clip"})
-        self.assertEqual(emptyRes.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertEqual(emptyRes.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertNotIn(self.tempMediaDir, str(emptyRes.data))
 
     def test_generate_download_filename_sanitizes_and_truncates_long_titles(self):
         # Ensure special characters are replaced with '_' and titles > 50 chars are truncated
@@ -349,6 +385,16 @@ class SpeedEditViewSetTest(APITestCase):
         self.assertEqual(response.data["rq_job_id"], "speed-job-999")
         mockDelay.assert_called_once_with(response.data["id"])
 
+    def test_list_and_detail_crud_methods_are_disabled(self):
+        # SpeedEditViewSet exposes only POST create + GET status; list and detail CRUD must be blocked.
+        listUrl = reverse("speed-edit-list")
+        self.assertEqual(self.client.get(listUrl).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        speedEdit = SpeedEditRequest.objects.create(source_clip=self.clipObj, speed_factor=1.5)
+        detailUrl = f"{listUrl}{speedEdit.id}/"
+        self.assertEqual(self.client.get(detailUrl).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.delete(detailUrl).status_code, status.HTTP_404_NOT_FOUND)
+
     def test_status_action_returns_speed_edit_details_or_400(self):
         speedEdit = SpeedEditRequest.objects.create(
             source_clip=self.clipObj,
@@ -366,8 +412,8 @@ class SpeedEditViewSetTest(APITestCase):
         self.assertEqual(validRes.data["id"], str(speedEdit.id))
 
 
-class CancelAndCleanupViewSetsTest(APITestCase):
-    """Tests for CancelRequestViewSet and CleanupOldFilesViewSet."""
+class CancelRequestViewSetTest(APITestCase):
+    """Tests for CancelRequestViewSet."""
 
     def setUp(self):
         self.clipRequest = ClipRequest.objects.create(
@@ -431,14 +477,6 @@ class CancelAndCleanupViewSetsTest(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
-    @patch("home.views.cleanup_old_files.delay")
-    def test_cleanup_old_files_endpoint_triggers_task(self, mockCleanupDelay):
-        # GET /api/cleanup-old-files/ dispatches background cleanup task
-        url = reverse("cleanup-old-files")
-        response = self.client.get(url)
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        mockCleanupDelay.assert_called_once()
-
 
 @override_settings(CACHES=TEST_THROTTLE_CACHE, ENABLE_RATE_LIMIT=True)
 class MediaProcessThrottlingTest(APITestCase):
@@ -479,17 +517,17 @@ class MediaProcessThrottlingTest(APITestCase):
     @patch("home.services.ClipProcessingService._check_ffmpeg")
     @patch("home.views.process_speed_edit_task.delay")
     @patch("home.views.process_clip_task.delay")
-    def test_clip_burst_limit_blocks_fourth_request_without_affecting_speed_edit_or_polling(
+    def test_clip_burst_limit_blocks_third_request_without_affecting_speed_edit_or_polling(
         self, mockClipDelay, mockSpeedDelay, mockCheckFfmpeg
     ):
-        # Clip creation allows 3/min; 4th returns 429 while polling and speed-edit remain unaffected
+        # Clip creation allows 2/min; 3rd returns 429 while polling and speed-edit remain unaffected
         mockClipDelay.return_value = SimpleNamespace(id="clip-job")
         mockSpeedDelay.return_value = SimpleNamespace(id="speed-job")
 
         clipUrl = reverse("clip-request-list")
         speedUrl = reverse("speed-edit-list")
 
-        for _ in range(3):
+        for _ in range(2):
             self.assertEqual(
                 self.client.post(clipUrl, self.clipPayload, format="json").status_code,
                 status.HTTP_201_CREATED,
@@ -515,17 +553,17 @@ class MediaProcessThrottlingTest(APITestCase):
     @patch("home.services.ClipProcessingService._check_ffmpeg")
     @patch("home.views.process_clip_task.delay")
     @patch("home.views.process_speed_edit_task.delay")
-    def test_speed_edit_burst_limit_blocks_sixth_request_without_affecting_clip_or_polling(
+    def test_speed_edit_burst_limit_blocks_third_request_without_affecting_clip_or_polling(
         self, mockSpeedDelay, mockClipDelay, mockCheckFfmpeg
     ):
-        # Speed edit creation allows 5/min; 6th returns 429 while polling and clip creation stay open
+        # Speed edit creation allows 2/min; 3rd returns 429 while polling and clip creation stay open
         mockSpeedDelay.return_value = SimpleNamespace(id="speed-job")
         mockClipDelay.return_value = SimpleNamespace(id="clip-job")
 
         speedUrl = reverse("speed-edit-list")
         clipUrl = reverse("clip-request-list")
 
-        for _ in range(5):
+        for _ in range(2):
             self.assertEqual(
                 self.client.post(speedUrl, self.speedPayload, format="json").status_code,
                 status.HTTP_201_CREATED,
@@ -550,8 +588,8 @@ class MediaProcessThrottlingTest(APITestCase):
 
     @patch("home.services.ClipProcessingService._check_ffmpeg")
     @patch("home.views.process_clip_task.delay")
-    def test_clip_hourly_limit_blocks_sixteenth_request_across_minutes(self, mockClipDelay, mockCheckFfmpeg):
-        # Simulate 5 bursts of 3 clip requests spaced 70s apart (15 total); 16th must hit 15/hour cap
+    def test_clip_hourly_limit_blocks_eleventh_request_across_minutes(self, mockClipDelay, mockCheckFfmpeg):
+        # Simulate 5 bursts of 2 clip requests spaced 70s apart (10 total); 11th must hit 10/hour cap
         mockClipDelay.return_value = SimpleNamespace(id="clip-job")
         clipUrl = reverse("clip-request-list")
         fakeClock = {"now": 1_000_000.0}
@@ -564,18 +602,18 @@ class MediaProcessThrottlingTest(APITestCase):
             patch("home.throttles.ClipHourlyThrottle.timer", side_effect=current_time),
         ):
             for _ in range(5):
-                for _ in range(3):
+                for _ in range(2):
                     res = self.client.post(clipUrl, self.clipPayload, format="json")
                     self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-                # Advance >60s after each batch so the 3/min burst resets and the 16th hits 15/hour
+                # Advance >60s after each batch so the 2/min burst resets and the 11th hits 10/hour
                 fakeClock["now"] += 70.0
 
             blockedRes = self.client.post(clipUrl, self.clipPayload, format="json")
             self.assertEqual(blockedRes.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
 
     @patch("home.views.process_speed_edit_task.delay")
-    def test_speed_edit_hourly_limit_blocks_twenty_first_request_across_minutes(self, mockSpeedDelay):
-        # Simulate 4 bursts of 5 speed-edit requests spaced 70s apart (20 total); 21st must hit 20/hour cap
+    def test_speed_edit_hourly_limit_blocks_eleventh_request_across_minutes(self, mockSpeedDelay):
+        # Simulate 5 bursts of 2 speed-edit requests spaced 70s apart (10 total); 11th must hit 10/hour cap
         mockSpeedDelay.return_value = SimpleNamespace(id="speed-job")
         speedUrl = reverse("speed-edit-list")
         fakeClock = {"now": 2_000_000.0}
@@ -587,11 +625,11 @@ class MediaProcessThrottlingTest(APITestCase):
             patch("home.throttles.SpeedEditBurstThrottle.timer", side_effect=current_time),
             patch("home.throttles.SpeedEditHourlyThrottle.timer", side_effect=current_time),
         ):
-            for _ in range(4):
-                for _ in range(5):
+            for _ in range(5):
+                for _ in range(2):
                     res = self.client.post(speedUrl, self.speedPayload, format="json")
                     self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-                # Advance >60s after each batch so the 5/min burst resets and the 21st hits 20/hour
+                # Advance >60s after each batch so the 2/min burst resets and the 11th hits 10/hour
                 fakeClock["now"] += 70.0
 
             blockedRes = self.client.post(speedUrl, self.speedPayload, format="json")
@@ -608,7 +646,7 @@ class MediaProcessThrottlingTest(APITestCase):
         proxyRestSettings = {**settings.REST_FRAMEWORK, "NUM_PROXIES": 1}
 
         with override_settings(REST_FRAMEWORK=proxyRestSettings):
-            for spoofedIp in ("1.1.1.1", "2.2.2.2", "3.3.3.3"):
+            for spoofedIp in ("1.1.1.1", "2.2.2.2"):
                 res = self.client.post(
                     clipUrl,
                     self.clipPayload,
@@ -617,12 +655,12 @@ class MediaProcessThrottlingTest(APITestCase):
                 )
                 self.assertEqual(res.status_code, status.HTTP_201_CREATED)
 
-            # 4th request from same real client IP (203.0.113.10) is blocked despite new spoofed prefix
+            # 3rd request from same real client IP (203.0.113.10) is blocked despite new spoofed prefix
             blockedRes = self.client.post(
                 clipUrl,
                 self.clipPayload,
                 format="json",
-                HTTP_X_FORWARDED_FOR="4.4.4.4, 203.0.113.10",
+                HTTP_X_FORWARDED_FOR="3.3.3.3, 203.0.113.10",
             )
             self.assertEqual(blockedRes.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
 
@@ -639,7 +677,7 @@ class MediaProcessThrottlingTest(APITestCase):
     @patch("home.services.ClipProcessingService._check_ffmpeg")
     @patch("home.views.process_clip_task.delay")
     def test_rate_limit_can_be_disabled_via_setting(self, mockClipDelay, mockCheckFfmpeg):
-        # When ENABLE_RATE_LIMIT is False (e.g. local dev), requests beyond 3/min are not throttled
+        # When ENABLE_RATE_LIMIT is False (e.g. local dev), requests beyond 2/min are not throttled
         mockClipDelay.return_value = SimpleNamespace(id="clip-job")
         clipUrl = reverse("clip-request-list")
 

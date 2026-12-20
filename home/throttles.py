@@ -19,26 +19,26 @@ class IpRateThrottle(SimpleRateThrottle):
 
 
 class ClipBurstThrottle(IpRateThrottle):
-    """Short-window burst throttle (3/min) for heavy video processing requests."""
+    """Short-window burst throttle (2/min) for heavy video processing requests."""
 
     scope = "clip_burst"
     rate = "2/min"  # Allow 2 requests per minute for bursty actions
 
 
 class ClipHourlyThrottle(IpRateThrottle):
-    """Sustained hourly throttle (15/hour) for heavy video processing requests."""
+    """Sustained hourly throttle (10/hour) for heavy video processing requests."""
 
     scope = "clip_hourly"
     rate = "10/hour"  # Allow 10 requests per hour for sustained actions
 
 class SpeedEditBurstThrottle(IpRateThrottle):
-    """Short-window burst throttle (3/min) for heavy video processing requests."""
+    """Short-window burst throttle (2/min) for heavy video processing requests."""
 
     scope = "speed_edit_burst"
     rate = "2/min"
 
 class SpeedEditHourlyThrottle(IpRateThrottle):
-    """Sustained hourly throttle (15/hour) for heavy video processing requests."""
+    """Sustained hourly throttle (10/hour) for heavy video processing requests."""
 
     scope = "speed_edit_hourly"
     rate = "10/hour"
