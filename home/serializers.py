@@ -61,9 +61,12 @@ class ClipRequestSerializer(FieldMixin, serializers.ModelSerializer):
     class Meta:
         model = ClipRequest
         fields = '__all__'
-        read_only_fields = ('id', 'created_at', 'updated_at', 'processed_at', 
-                           'error_message', 'processing_log', 'video_info', 
-                           'clip_duration', 'total_time_taken', 'rq_job_id')    
+        # Prevent clients from forging job state, ownership, or internal worker fields on POST.
+        read_only_fields = (
+            'id', 'created_at', 'updated_at', 'is_active', 'user', 'status',
+            'processed_at', 'error_message', 'processing_log', 'video_info',
+            'clip_duration', 'total_time_taken', 'rq_job_id', 'proxy',
+        )
 
     def validate_youtube_url(self, value):
         """
@@ -150,6 +153,13 @@ class SpeedEditRequestSerializer(FieldMixin, serializers.ModelSerializer):
     class Meta:
         model = SpeedEditRequest
         fields = '__all__'
+        # Only uploaded_video, source_clip, and speed_factor are client-supplied; everything else is server-managed.
+        read_only_fields = (
+            'id', 'created_at', 'updated_at', 'is_active', 'user', 'status',
+            'output_video', 'output_size', 'output_duration',
+            'original_duration', 'original_size', 'processing_time',
+            'error_message', 'rq_job_id',
+        )
 
     def validate_speed_factor(self, value):
         """

@@ -144,6 +144,11 @@ STATIC_ROOT = os.path.join(BASE_DIR, 'static')
 MEDIA_ROOT = os.path.join(BASE_DIR,'media')
 MEDIA_URL = '/media/'
 
+# Offload MP4 download streaming to Nginx via X-Accel-Redirect in production so Gunicorn workers stay free.
+# Keep False in local dev (without Nginx) so Django falls back to FileResponse.
+USE_NGINX_ACCEL_REDIRECT = os.environ.get("USE_NGINX_ACCEL_REDIRECT", "False").strip().lower() == "true"
+NGINX_ACCEL_REDIRECT_PREFIX = os.environ.get("NGINX_ACCEL_REDIRECT_PREFIX", "/internal_media").rstrip("/")
+
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.0/ref/settings/#default-auto-field
 
