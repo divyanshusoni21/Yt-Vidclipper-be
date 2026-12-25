@@ -123,7 +123,6 @@ class ClipProcessingService:
                     '-reconnect_streamed', '1',
                     '-reconnect_delay_max', '5',
                     '-multiple_requests', '1',
-                    '-buffer_size', '32M',
                 ]
             },
             # Remux only. faststart moves the moov atom; this is not a re-encode.
@@ -198,15 +197,27 @@ class ClipProcessingService:
 
         clipRequest.save(update_fields=['video_info', 'clip_duration', 'end_time'])
     
-    def download_and_create_clips(self, clipRequest:ClipRequest, startSec: int, endSec: int, clipDurationSeconds: int,out720pPathAbsolute: str,out480pPathAbsolute: str) -> str:
+    def download_and_create_clips(
+        self,
+        clipRequest: ClipRequest,
+        startSec: int,
+        endSec: int,
+        clipDurationSeconds: int,
+        out720pPathAbsolute: str,
+        # out480pPathAbsolute: str | None = None,
+    ) -> str:
         """
-        Fetch YouTube metadata once, then download the 720p and 480p windows
-        from that same manifest at the same time. No libx264 pass.
+        Fetch YouTube metadata once, then download the 720p window
+        from that same manifest. No libx264 pass.
         """
         proxy = self.get_proxy()
         baseOpts = self._base_ydl_opts(startSec, endSec, proxy)
 
-        for outPath in (out720pPathAbsolute, out480pPathAbsolute):
+        # Only 720p is generated for now; uncomment 480p path when re-enabling multi-resolution output.
+        for outPath in (
+            out720pPathAbsolute,
+            # out480pPathAbsolute,
+        ):
             dirName = os.path.dirname(outPath)
             if dirName:
                 os.makedirs(dirName, exist_ok=True)
@@ -223,12 +234,12 @@ class ClipProcessingService:
 
         self.save_video_info(info, clipRequest, clipDurationSeconds, endSec)
 
-        # Same manifest, two independent CDN fetches. Two workers so neither waits on the other.
+        # Download 720p only for now; 480p job is commented out so it can be re-enabled easily.
         clipJobs = (
             (out720pPathAbsolute, 720),
-            (out480pPathAbsolute, 480),
+            # (out480pPathAbsolute, 480),
         )
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        with ThreadPoolExecutor(max_workers=len(clipJobs)) as executor:
             futures = [
                 executor.submit(self.download_clip, baseOpts, info, outputPath, maxHeight)
                 for outputPath, maxHeight in clipJobs
@@ -286,11 +297,11 @@ class ClipProcessingService:
             
             # Prepare output filenames
             out720pPath = "720p.mp4"
-            out480pPath = "480p.mp4"
+            # out480pPath = "480p.mp4"
     
             # Absolute paths for file operations
             out720pPathAbsolute = os.path.join(request_dir, out720pPath)
-            out480pPathAbsolute = os.path.join(request_dir, out480pPath)
+            # out480pPathAbsolute = os.path.join(request_dir, out480pPath)
     
             startSec = time_to_seconds(str(clipRequest.start_time))
             endSec = time_to_seconds(str(clipRequest.end_time))
@@ -299,7 +310,15 @@ class ClipProcessingService:
     
             t2 = time()
             
-            proxy = self.download_and_create_clips(clipRequest, startSec, endSec, clipDurationSeconds, out720pPathAbsolute, out480pPathAbsolute)
+            # Generate 720p clip only for now (480p temporarily disabled)
+            proxy = self.download_and_create_clips(
+                clipRequest,
+                startSec,
+                endSec,
+                clipDurationSeconds,
+                out720pPathAbsolute,
+                # out480pPathAbsolute,
+            )
 
             t3 = time()
             
@@ -307,7 +326,7 @@ class ClipProcessingService:
                 clipRequest,
                 'download_720p_clip',
                 'info',
-                {'message': f'Downloaded 720p and 480p clips in {t3 - t2:.2f}s'}
+                {'message': f'Downloaded 720p clip in {t3 - t2:.2f}s'}
             )
             
             # Verify output file exists and has content
@@ -317,11 +336,12 @@ class ClipProcessingService:
             # --- Create Clip object for 720p ---
             self.create_clip_object(out720pPathAbsolute, clipRequest, clipDurationSeconds, '720p')
               
-            # Verify output
-            if not os.path.exists(out480pPathAbsolute) or os.path.getsize(out480pPathAbsolute) == 0:
-                raise ProcessingFailedException("Output 480p file is empty or missing")
-            # --- Create Clip object for 480p ---
-            self.create_clip_object(out480pPathAbsolute, clipRequest, clipDurationSeconds, '480p')
+            # 480p clip creation is temporarily disabled; uncomment to re-enable.
+            # # Verify output
+            # if not os.path.exists(out480pPathAbsolute) or os.path.getsize(out480pPathAbsolute) == 0:
+            #     raise ProcessingFailedException("Output 480p file is empty or missing")
+            # # --- Create Clip object for 480p ---
+            # self.create_clip_object(out480pPathAbsolute, clipRequest, clipDurationSeconds, '480p')
 
             t4 = time()
             # Cancel can land while ffmpeg is still running. Do not overwrite that status.

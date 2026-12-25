@@ -138,7 +138,7 @@ class ClipProcessingServiceTest(TestCase):
 
         service = ClipProcessingService()
         out720 = os.path.join(self.tempMediaDir, "720p.mp4")
-        out480 = os.path.join(self.tempMediaDir, "480p.mp4")
+        # out480 = os.path.join(self.tempMediaDir, "480p.mp4")
 
         with self.assertRaises(ProcessingFailedException):
             service.download_and_create_clips(
@@ -147,7 +147,7 @@ class ClipProcessingServiceTest(TestCase):
                 endSec=20,
                 clipDurationSeconds=10,
                 out720pPathAbsolute=out720,
-                out480pPathAbsolute=out480,
+                # out480pPathAbsolute=out480,
             )
 
         mockYdlInstance.extract_info.assert_called_once_with(
@@ -157,15 +157,14 @@ class ClipProcessingServiceTest(TestCase):
         )
 
     @patch("home.services.shutil.which", return_value="/usr/bin/ffmpeg")
-    def test_process_clip_request_success_creates_720p_and_480p_clips(self, mockWhich):
+    def test_process_clip_request_success_creates_720p_clip(self, mockWhich):
         service = ClipProcessingService()
 
-        def fake_download(clipReq, startSec, endSec, durationSec, out720Path, out480Path):
-            # Write non-empty dummy MP4 files to simulate yt-dlp output
-            for filePath in (out720Path, out480Path):
-                os.makedirs(os.path.dirname(filePath), exist_ok=True)
-                with open(filePath, "wb") as fileHandle:
-                    fileHandle.write(b"0" * (512 * 1024))
+        def fake_download(clipReq, startSec, endSec, durationSec, out720Path):
+            # Write non-empty dummy MP4 file to simulate 720p yt-dlp output (480p is disabled)
+            os.makedirs(os.path.dirname(out720Path), exist_ok=True)
+            with open(out720Path, "wb") as fileHandle:
+                fileHandle.write(b"0" * (512 * 1024))
             return "http://proxy1:8080"
 
         with patch.object(service, "download_and_create_clips", side_effect=fake_download):
@@ -175,18 +174,19 @@ class ClipProcessingServiceTest(TestCase):
         self.clipRequest.refresh_from_db()
         self.assertEqual(self.clipRequest.status, CLIP_STATUS_CHOICES.COMPLETED)
         self.assertEqual(self.clipRequest.proxy, "http://proxy1:8080")
-        self.assertEqual(Clip.objects.filter(clip_request=self.clipRequest).count(), 2)
+        clips = Clip.objects.filter(clip_request=self.clipRequest)
+        self.assertEqual(clips.count(), 1)
+        self.assertEqual(clips.first().resolution, "720p")
 
     @patch("home.services.shutil.which", return_value="/usr/bin/ffmpeg")
     def test_process_clip_request_preserves_cancelled_status(self, mockWhich):
         # If user cancels while download is running, process_clip_request must not overwrite CANCELLED with COMPLETED
         service = ClipProcessingService()
 
-        def fake_download_Then_cancel(clipReq, startSec, endSec, durationSec, out720Path, out480Path):
-            for filePath in (out720Path, out480Path):
-                os.makedirs(os.path.dirname(filePath), exist_ok=True)
-                with open(filePath, "wb") as fileHandle:
-                    fileHandle.write(b"video-bytes")
+        def fake_download_Then_cancel(clipReq, startSec, endSec, durationSec, out720Path):
+            os.makedirs(os.path.dirname(out720Path), exist_ok=True)
+            with open(out720Path, "wb") as fileHandle:
+                fileHandle.write(b"video-bytes")
             ClipRequest.objects.filter(id=clipReq.id).update(status=CLIP_STATUS_CHOICES.CANCELLED)
             return ""
 
